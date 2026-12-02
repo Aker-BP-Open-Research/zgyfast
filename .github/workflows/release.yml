@@ -1,0 +1,64 @@
+# Build abi3 wheels (one per platform covers Python >= 3.10) and an sdist.
+# On a v* tag, attach them to a GitHub Release, which works as a uv/pip flat index.
+# Only actions/* and astral-sh/setup-uv are used (few third-party actions); maturin runs via uvx.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MATURIN: uvx --from "maturin>=1.9,<2" maturin
+
+jobs:
+  wheels:
+    strategy:
+      matrix:
+        include:
+          # Linux wheels build in manylinux_2_28 images so they install on glibc >= 2.28.
+          - { os: ubuntu-latest, container: "quay.io/pypa/manylinux_2_28_x86_64" }
+          - { os: ubuntu-24.04-arm, container: "quay.io/pypa/manylinux_2_28_aarch64" }
+          - { os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Rust (manylinux image has none)
+        if: matrix.container
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - run: ${{ env.MATURIN }} build --release --out dist
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: ${{ env.MATURIN }} sdist --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+  release:
+    needs: [wheels, sdist]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

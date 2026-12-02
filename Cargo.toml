@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/zfp", "crates/zgy", "crates/zgy-py", "crates/zgy-wasm"]
+
+[profile.release]
+codegen-units = 1
+lto = true

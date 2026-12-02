@@ -1,0 +1,10 @@
+[package]
+name = "zgy-zfp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Pure-Rust ZFP codec (float32/int32, 1D-3D) bit-compatible with zfpy/ZFP 1.0 full-header streams"
+license = "BSD-3-Clause"
+
+[dependencies]
+

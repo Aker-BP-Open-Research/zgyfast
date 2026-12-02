@@ -1,0 +1,75 @@
+<!doctype html>
+<!-- Demo: open a .zgy file in the browser and view inlines / crosslines / z-slices.
+     Build: wasm-pack build crates/zgy-wasm --release --target web --out-dir ../../js/pkg --out-name zgyfast
+     Serve this folder over HTTP (e.g. `python -m http.server -d js`); file:// cannot load wasm modules. -->
+<meta charset="utf-8">
+<title>zgyfast viewer</title>
+<style>body{font:14px sans-serif;margin:1em} canvas{image-rendering:pixelated;border:1px solid #888;max-width:100%}</style>
+<p>Open a file, or use <code>index.html?url=file.zgy</code>.
+  <input type="file" id="file" accept=".zgy">
+  <select id="dir"><option value="il">inline</option><option value="xl">crossline</option><option value="z">z-slice</option></select>
+  <input type="range" id="pos" min="0" value="0"> <span id="label"></span>
+  <button id="save" disabled>write copy</button></p>
+<canvas id="view"></canvas>
+<script type="module">
+import init, { SeismicReader, SeismicWriter } from "./pkg/zgyfast.js";
+await init();
+
+const $ = (id) => document.getElementById(id);
+let r = null;
+
+async function load(buffer) {
+  r?.free();
+  r = new SeismicReader(new Uint8Array(buffer));
+  $("save").disabled = false;
+  setDir();
+}
+$("file").onchange = async (e) => load(await e.target.files[0].arrayBuffer());
+// index.html?url=some.zgy opens a file from the server.
+const url = new URLSearchParams(location.search).get("url");
+if (url) load(await (await fetch(url)).arrayBuffer());
+$("dir").onchange = () => setDir();
+$("pos").oninput = () => draw();
+
+function setDir() {
+  const n = { il: r.nIlines, xl: r.nXlines, z: r.nSamples }[$("dir").value];
+  $("pos").max = n - 1;
+  $("pos").value = Math.floor(n / 2);
+  draw();
+}
+
+function draw() {
+  const p = Number($("pos").value), d = $("dir").value;
+  const t0 = performance.now();
+  // Plane shape (rows, cols); data is C order with the last axis fastest.
+  const [data, rows, cols, label] =
+    d === "il" ? [r.readInline(p), r.nXlines, r.nSamples, `inline ${r.ilines[p]}`]
+    : d === "xl" ? [r.readCrossline(p), r.nIlines, r.nSamples, `crossline ${r.xlines[p]}`]
+    : [r.readZslice(p), r.nIlines, r.nXlines, `z ${r.samples[p]}`];
+  const ms = (performance.now() - t0).toFixed(1);
+  let lim = 0;
+  for (const v of data) if (Number.isFinite(v)) lim = Math.max(lim, Math.abs(v));
+  // Draw with samples going down: x = row, y = col.
+  const c = $("view"), ctx = c.getContext("2d");
+  c.width = rows; c.height = cols;
+  const img = ctx.createImageData(rows, cols);
+  for (let x = 0; x < rows; x++)
+    for (let y = 0; y < cols; y++) {
+      const g = 128 + 127 * (data[x * cols + y] / (lim || 1));
+      const o = 4 * (y * rows + x);
+      img.data[o] = img.data[o + 1] = img.data[o + 2] = g; img.data[o + 3] = 255;
+    }
+  ctx.putImageData(img, 0, 0);
+  $("label").textContent = `${label} (${ms} ms)`;
+}
+
+// Write the volume back out with the writer (LODs, statistics, histogram), then download it.
+$("save").onclick = () => {
+  const w = new SeismicWriter([r.nIlines, r.nXlines, r.nSamples], r.samples[0], r.zinc,
+                              r.annotstart, r.annotinc, r.corners);
+  w.writeVolume(r.readVolume());
+  const url = URL.createObjectURL(new Blob([w.finish()]));
+  Object.assign(document.createElement("a"), { href: url, download: "copy.zgy" }).click();
+  w.free();
+};
+</script>
