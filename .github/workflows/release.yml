@@ -1,5 +1,6 @@
 # Build abi3 wheels (one per platform covers Python >= 3.10) and an sdist.
-# On a v* tag, attach them to a GitHub Release, which works as a uv/pip flat index.
+# On a v* tag, attach them to a GitHub Release and upload them to PyPI (trusted publishing:
+# PyPI publisher AkerBP/zgyfast, workflow release.yml, environment pypi).
 # Only actions/* and astral-sh/setup-uv are used (few third-party actions); maturin runs via uvx.
 name: release
 on:
@@ -62,3 +63,17 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+
+  pypi:
+    needs: [release]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: uv publish dist/*

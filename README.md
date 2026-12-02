@@ -12,7 +12,7 @@ written in Rust, with Python and JavaScript (WebAssembly) bindings.
   bricks (read and write, with a pure-Rust ZFP codec in `crates/zfp`, so no C library is needed).
 - **Cloud reads:** Azure Blob and other http(s) storage, with parallel range requests.
 - **Safe writes:** a file appears only when it is complete; writes can come in any order.
-- **Documented format:** [SPEC.md](SPEC.md) describes the file format byte by byte.
+- **Documented format:** [SPEC.md](https://github.com/AkerBP/zgyfast/blob/main/SPEC.md) describes the file format byte by byte.
 
 ## Performance
 
@@ -173,7 +173,7 @@ and an sdist and attaches them to the release.
 
 ## License
 
-Apache-2.0 ([LICENSE](LICENSE)). The ZFP codec in `crates/zfp` is a port of
+Apache-2.0 ([LICENSE](https://github.com/AkerBP/zgyfast/blob/main/LICENSE)). The ZFP codec in `crates/zfp` is a port of
 [ZFP](https://github.com/LLNL/zfp) 1.0 and keeps its BSD-3-Clause license
-([crates/zfp/LICENSE](crates/zfp/LICENSE), [NOTICE](crates/zfp/NOTICE)). Some tests and
+([crates/zfp/LICENSE](https://github.com/AkerBP/zgyfast/blob/main/crates/zfp/LICENSE), [NOTICE](https://github.com/AkerBP/zgyfast/blob/main/crates/zfp/NOTICE)). Some tests and
 the test data in `tests/` come from [pyzgy](https://github.com/equinor/pyzgy) (Apache-2.0).

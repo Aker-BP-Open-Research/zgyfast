@@ -2,10 +2,15 @@
 name = "zgyfast"
 version = "0.1.0"
 description = "Fast ZGY reader/writer (Rust) with a pyzgy-like API"
+readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0 AND BSD-3-Clause"
 license-files = ["LICENSE", "crates/zfp/LICENSE", "crates/zfp/NOTICE"]
 dependencies = ["numpy"]
+
+[project.urls]
+Repository = "https://github.com/AkerBP/zgyfast"
+Issues = "https://github.com/AkerBP/zgyfast/issues"
 
 [dependency-groups]
 dev = ["pytest", "segyio"]
