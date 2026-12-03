@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Fast ZGY reader/writer (Rust) with a pyzgy-like API"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "Apache-2.0 AND BSD-3-Clause"
+license = "MIT AND BSD-3-Clause"
 license-files = ["LICENSE", "crates/zfp/LICENSE", "crates/zfp/NOTICE"]
 dependencies = ["numpy"]
 

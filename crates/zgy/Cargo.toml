@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Fast reader and writer for ZGY seismic files (OpenZGY compatible)"
-license = "Apache-2.0"
+license = "MIT"
 
 [features]
 default = ["parallel"]

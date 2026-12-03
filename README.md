@@ -173,7 +173,8 @@ and an sdist and attaches them to the release.
 
 ## License
 
-Apache-2.0 ([LICENSE](https://github.com/AkerBP/zgyfast/blob/main/LICENSE)). The ZFP codec in `crates/zfp` is a port of
+MIT ([LICENSE](https://github.com/AkerBP/zgyfast/blob/main/LICENSE)). The ZFP codec in `crates/zfp` is a port of
 [ZFP](https://github.com/LLNL/zfp) 1.0 and keeps its BSD-3-Clause license
 ([crates/zfp/LICENSE](https://github.com/AkerBP/zgyfast/blob/main/crates/zfp/LICENSE), [NOTICE](https://github.com/AkerBP/zgyfast/blob/main/crates/zfp/NOTICE)). Some tests and
-the test data in `tests/` come from [pyzgy](https://github.com/equinor/pyzgy) (Apache-2.0).
+the test data in `tests/` come from [pyzgy](https://github.com/equinor/pyzgy) and keep its Apache-2.0
+license ([tests/LICENSE](https://github.com/AkerBP/zgyfast/blob/main/tests/LICENSE)).
