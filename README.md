@@ -67,7 +67,7 @@ with zgyfast.open("in.zgy") as f:              # segyio-like, as pyzgy.open
 
 with zgyfast.SeismicReader("in.zgy") as r:     # as pyzgy.read.SeismicReader
     a = r.read_inline_number(r.ilines[0])
-    b = r.read_subvolume(min_il=0, max_il=10, min_xl=0, max_xl=10, min_z=0, max_z=100)
+    b = r.read_subvolume(min_il=0, max_il=2, min_xl=0, max_xl=2, min_z=0, max_z=20)
     cube = r.read_volume()
 
 data = np.zeros((10, 10, 10), np.float32)
