@@ -12,7 +12,7 @@ written in Rust, with Python and JavaScript (WebAssembly) bindings.
   bricks (read and write, with a pure-Rust ZFP codec in `crates/zfp`, so no C library is needed).
 - **Cloud reads:** Azure Blob and other http(s) storage, with parallel range requests.
 - **Safe writes:** a file appears only when it is complete; writes can come in any order.
-- **Documented format:** [SPEC.md](https://github.com/AkerBP/zgyfast/blob/main/SPEC.md) describes the file format byte by byte.
+- **Documented format:** [SPEC.md](https://github.com/Aker-BP-Open-Research/zgyfast/blob/main/SPEC.md) describes the file format byte by byte.
 
 ## Performance
 
@@ -49,7 +49,7 @@ macOS: install from source (needs a C linker and Rust >= 1.88; maturin downloads
 `cargo` is missing):
 
 ```sh
-pip install "zgyfast @ git+https://github.com/AkerBP/zgyfast"
+pip install "zgyfast @ git+https://github.com/Aker-BP-Open-Research/zgyfast"
 ```
 
 ## Python
@@ -173,8 +173,8 @@ and an sdist and attaches them to the release.
 
 ## License
 
-MIT ([LICENSE](https://github.com/AkerBP/zgyfast/blob/main/LICENSE)). The ZFP codec in `crates/zfp` is a port of
+MIT ([LICENSE](https://github.com/Aker-BP-Open-Research/zgyfast/blob/main/LICENSE)). The ZFP codec in `crates/zfp` is a port of
 [ZFP](https://github.com/LLNL/zfp) 1.0 and keeps its BSD-3-Clause license
-([crates/zfp/LICENSE](https://github.com/AkerBP/zgyfast/blob/main/crates/zfp/LICENSE), [NOTICE](https://github.com/AkerBP/zgyfast/blob/main/crates/zfp/NOTICE)). Some tests and
+([crates/zfp/LICENSE](https://github.com/Aker-BP-Open-Research/zgyfast/blob/main/crates/zfp/LICENSE), [NOTICE](https://github.com/Aker-BP-Open-Research/zgyfast/blob/main/crates/zfp/NOTICE)). Some tests and
 the test data in `tests/` come from [pyzgy](https://github.com/equinor/pyzgy) and keep its Apache-2.0
-license ([tests/LICENSE](https://github.com/AkerBP/zgyfast/blob/main/tests/LICENSE)).
+license ([tests/LICENSE](https://github.com/Aker-BP-Open-Research/zgyfast/blob/main/tests/LICENSE)).

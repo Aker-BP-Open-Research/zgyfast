@@ -9,8 +9,8 @@ license-files = ["LICENSE", "crates/zfp/LICENSE", "crates/zfp/NOTICE"]
 dependencies = ["numpy"]
 
 [project.urls]
-Repository = "https://github.com/AkerBP/zgyfast"
-Issues = "https://github.com/AkerBP/zgyfast/issues"
+Repository = "https://github.com/Aker-BP-Open-Research/zgyfast"
+Issues = "https://github.com/Aker-BP-Open-Research/zgyfast/issues"
 
 [dependency-groups]
 dev = ["pytest", "segyio"]
