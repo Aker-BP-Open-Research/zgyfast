@@ -3,6 +3,7 @@ same as the local file."""
 
 import http.server
 import os
+import sys
 import threading
 
 import numpy as np
@@ -59,6 +60,7 @@ def test_blobs_read_as_the_local_file(urls):
         np.testing.assert_array_equal(f.iline[f.ilines[1]], local.read((1, 0, 0), (1, n[1], n[2]))[0])
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no fork()")
 def test_forked_child_reads_with_its_own_connections(urls):
     """A child made by fork() after a remote read opens its own connections."""
     import multiprocessing
