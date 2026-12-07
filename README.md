@@ -168,8 +168,9 @@ PYTHONPATH=<pyzgy checkout> python -m pytest tests/test_openzgy_compat.py   # vs
 cargo test -p zgy-zfp                                # ZFP codec vs zfpy fixtures
 ```
 
-New release: push a `v*` tag; `.github/workflows/release.yml` builds the wheels
-and an sdist and attaches them to the release.
+`.github/workflows/release.yml` builds and tests the wheels on Linux (x86_64, aarch64),
+Windows (x86_64) and macOS (arm64, x86_64) for every push to main and every pull request.
+New release: push a `v*` tag; the same workflow attaches the wheels and an sdist to the release.
 
 ## License
 
