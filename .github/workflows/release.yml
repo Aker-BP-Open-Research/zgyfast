@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read  # PR and branch builds need no write access; only `release` gets it
 
 env:
   MATURIN: uvx --from "maturin>=1.9,<2" maturin
@@ -65,6 +65,8 @@ jobs:
     needs: [wheels, sdist]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write  # gh release create
     steps:
       - uses: actions/download-artifact@v4
         with:
