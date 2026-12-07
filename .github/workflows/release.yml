@@ -1,6 +1,5 @@
 # Build abi3 wheels (one per platform covers Python >= 3.10) and an sdist, and test each wheel
-# on the runner that built it (so every OS/CPU pair runs the tests). Runs on pushes to main and on
-# PRs from branches of this repository; PRs from forks do not run it (`if:` on the jobs below).
+# on the runner that built it (so every OS/CPU pair runs the tests). Runs on pushes to main and PRs.
 # On a v* tag, attach them to a GitHub Release and upload them to PyPI (trusted publishing:
 # PyPI publisher Aker-BP-Open-Research/zgyfast, workflow release.yml, environment pypi).
 # Only actions/* and astral-sh/setup-uv are used (few third-party actions); maturin runs via uvx.
@@ -20,7 +19,6 @@ env:
 
 jobs:
   wheels:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false  # show results for every platform
       matrix:
@@ -53,7 +51,6 @@ jobs:
           path: dist
 
   sdist:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
