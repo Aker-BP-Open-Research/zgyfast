@@ -32,8 +32,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Install Rust (manylinux image has none)
         if: matrix.container
         run: |
@@ -45,7 +45,7 @@ jobs:
       # Test the built wheel, not a source build. Python 3.12: segyio has no cp310 wheels.
       - run: uv run --no-project -p 3.12 --with "$(ls dist/*.whl)" --with pytest --with segyio pytest tests
         shell: bash
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.os }}
           path: dist
@@ -53,10 +53,10 @@ jobs:
   sdist:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: ${{ env.MATURIN }} sdist --out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sdist
           path: dist
@@ -68,7 +68,7 @@ jobs:
     permissions:
       contents: write  # gh release create
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -83,8 +83,8 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: astral-sh/setup-uv@v6
-      - uses: actions/download-artifact@v4
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
