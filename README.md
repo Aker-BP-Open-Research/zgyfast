@@ -36,8 +36,12 @@ in Python. Several processes can raise its throughput for many reads, not the ti
 
 ## Install
 
-Linux (x86_64/aarch64, glibc >= 2.28) and Windows (x64), Python >= 3.10; prebuilt wheels,
-no Rust toolchain needed:
+Prebuilt wheels for Python >= 3.10, no Rust toolchain needed:
+
+- Linux: x86_64 and aarch64, glibc >= 2.28
+- macOS: Apple silicon (arm64, macOS >= 11) and Intel (x86_64, macOS >= 10.12)
+- Windows: x64
+
 
 ```sh
 pip install zgyfast
@@ -45,8 +49,8 @@ pip install zgyfast
 uv add zgyfast
 ```
 
-macOS: install from source (needs a C linker and Rust >= 1.88; maturin downloads Rust if
-`cargo` is missing):
+Other platforms: install from source (needs a C linker and Rust >= 1.88; maturin downloads Rust
+if `cargo` is missing):
 
 ```sh
 pip install "zgyfast @ git+https://github.com/Aker-BP-Open-Research/zgyfast"
@@ -168,8 +172,9 @@ PYTHONPATH=<pyzgy checkout> python -m pytest tests/test_openzgy_compat.py   # vs
 cargo test -p zgy-zfp                                # ZFP codec vs zfpy fixtures
 ```
 
-New release: push a `v*` tag; `.github/workflows/release.yml` builds the wheels
-and an sdist and attaches them to the release.
+`.github/workflows/release.yml` builds and tests the wheels on Linux (x86_64, aarch64),
+Windows (x86_64) and macOS (arm64, x86_64) for every push to main and every pull request.
+New release: push a `v*` tag; the same workflow attaches the wheels and an sdist to the release.
 
 ## License
 

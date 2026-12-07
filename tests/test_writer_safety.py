@@ -61,6 +61,7 @@ def _sum(fn):
     return float(zgyfast.tools.cube(fn).sum())
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no fork()")
 @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
 def test_fork_after_parallel_read(tmp_path):
     fn = tmp_path / "v.zgy"
