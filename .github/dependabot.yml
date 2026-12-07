@@ -1,0 +1,9 @@
+# Update the SHA pins of the actions in .github/workflows (see release.yml).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7  # a bad release is usually found and pulled within days
