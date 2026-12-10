@@ -6,8 +6,8 @@
 //! OpenZGY/Python, rebuilt here from per-column histograms with Morton prefix sums.
 
 use crate::meta::{decode_entry, DataType, Entry, Histogram, InfoHeader, Meta, HIST_BINS};
-use crate::reader::{load_brick, Brick};
-use crate::{par_map, rint, with_scratch, Error, Result, Storage};
+use crate::reader::{decode_brick, fetch, load_brick, stored_range, Brick};
+use crate::{par_map, rint, threads, with_scratch, Error, Result, Storage};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,6 +29,20 @@ pub struct WriterOptions {
     pub corners: [[f64; 2]; 4],
     /// ZFP compression with this signal-to-noise ratio in dB (float32 only). None = uncompressed.
     pub snr: Option<f32>,
+}
+
+/// Most bytes of one joined read or write. On BeeGFS, 16 MiB requests reach the sequential
+/// rate (measured: reads 1.1 GB/s, writes 1.7 GB/s) where 256 KiB brick requests get
+/// 39 MB/s (scattered reads) and 0.46 GB/s (writes).
+const IO_RUN: usize = 16 << 20;
+
+/// A brick to append to the file: (LUT index, bytes, LUT tag).
+type NewBrick = (usize, Vec<u8>, u64);
+
+/// Bricks per parallel batch of `write()` and `close()`: enough jobs to balance the threads,
+/// few enough that the encoded batch stays small.
+fn batch() -> usize {
+    4 * threads()
 }
 
 /// A LOD-0 brick that is not completely written yet (storage values).
@@ -60,6 +74,12 @@ pub struct Writer<S: Storage> {
     pending: Mutex<HashMap<usize, Partial>>,
     /// (temporary file, output file): `close()` renames, drop without close deletes.
     rename: Option<(PathBuf, PathBuf)>,
+    /// Int files: statistics and histogram of each LOD-0 column block, counted when its
+    /// bricks are stored, so `close()` need not read them back. `true` = a brick of the
+    /// block was stored twice; `close()` reads that block.
+    counted: Vec<Mutex<(IntAcc, bool)>>,
+    /// Int files: histogram bin of each storage value from `imin` on.
+    hbins: Vec<u8>,
 }
 
 #[cfg(any(unix, windows))]
@@ -204,6 +224,13 @@ impl Sum {
     fn get(&self) -> f64 {
         self.s + self.c
     }
+    fn exact(x: i128) -> Sum {
+        let s = x as f64;
+        Sum {
+            s,
+            c: (x - s as i128) as f64,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -239,6 +266,57 @@ impl Stats {
         self.ssq.merge(&o.ssq);
         self.min = self.min.min(o.min);
         self.max = self.max.max(o.max);
+    }
+}
+
+/// Exact statistics and histogram of int storage values.
+#[derive(Clone)]
+struct IntAcc {
+    cnt: i64,
+    sum: i128,
+    ssq: i128,
+    min: i64,
+    max: i64,
+    h: [u64; HIST_BINS],
+}
+
+impl IntAcc {
+    const EMPTY: IntAcc = IntAcc {
+        cnt: 0,
+        sum: 0,
+        ssq: 0,
+        min: i64::MAX,
+        max: i64::MIN,
+        h: [0; HIST_BINS],
+    };
+    /// Add `n` samples of storage value `v`; `hbins` as `Writer::hbins`, `base` = imin.
+    fn add(&mut self, v: i64, n: i64, hbins: &[u8], base: i64) {
+        self.cnt += n;
+        self.sum += (v * n) as i128;
+        self.ssq += (v * v) as i128 * n as i128;
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        self.h[hbins[(v - base) as usize] as usize] += n as u64;
+    }
+    fn merge(&mut self, o: &IntAcc) {
+        self.cnt += o.cnt;
+        self.sum += o.sum;
+        self.ssq += o.ssq;
+        self.min = self.min.min(o.min);
+        self.max = self.max.max(o.max);
+        self.h.iter_mut().zip(&o.h).for_each(|(a, b)| *a += b);
+    }
+    fn stats(&self) -> Stats {
+        if self.cnt == 0 {
+            return Stats::EMPTY;
+        }
+        Stats {
+            cnt: self.cnt,
+            sum: Sum::exact(self.sum),
+            ssq: Sum::exact(self.ssq),
+            min: self.min as f64,
+            max: self.max as f64,
+        }
     }
 }
 
@@ -291,6 +369,19 @@ impl Binner {
     }
 }
 
+/// Samples for `Writer::write_src` in C order, or one storage value for the whole box.
+#[derive(Clone, Copy)]
+enum Src<'a> {
+    /// Values of a float file.
+    F32(&'a [f32]),
+    /// Float values for an int file, scaled to storage values per brick.
+    Scale(&'a [f32]),
+    /// Storage values of an int8 / int16 file.
+    I8(&'a [i8]),
+    I16(&'a [i16]),
+    Const(f32),
+}
+
 /// Decimated octant of a brick for its parent.
 enum Oct {
     Missing,
@@ -304,8 +395,11 @@ struct Lods {
     codes: Vec<u64>,
     /// cum[n] = sum of the histograms of the first n blocks in `codes` order.
     cum: Vec<[u64; HIST_BINS]>,
-    hmin: f64,
-    hmax: f64,
+    /// Histogram bin of a value for WeightedAverage: `weight_bin(v, factor, offset)`.
+    factor: f64,
+    offset: f64,
+    /// Int files: that bin for each storage value from `imin` on.
+    int_bins: Vec<u8>,
 }
 
 impl Lods {
@@ -378,7 +472,7 @@ impl<S: Storage> Writer<S> {
         )?;
         let bb = meta.brick_bytes() as u64;
         let end = (meta.header_bytes() as u64).next_multiple_of(bb);
-        let w = Writer {
+        let mut w = Writer {
             lut: (0..meta.blut.len()).map(|_| AtomicU64::new(0)).collect(),
             csize: (0..meta.blut.len()).map(|_| AtomicUsize::new(0)).collect(),
             s,
@@ -391,7 +485,20 @@ impl<S: Storage> Writer<S> {
             precision,
             pending: Mutex::default(),
             rename: None,
+            counted: vec![],
+            hbins: vec![],
         };
+        if dt.is_int() {
+            let (imin, imax) = dt.limits();
+            let binner = Binner::new(imin, imax, false);
+            w.hbins = (imin as i32..=imax as i32)
+                .map(|v| binner.bin(v as f32).unwrap() as u8)
+                .collect();
+            let l = w.meta.lodsizes[0];
+            w.counted = (0..l[0].div_ceil(2) * l[1].div_ceil(2))
+                .map(|_| Mutex::new((IntAcc::EMPTY, false)))
+                .collect();
+        }
         w.write_header()?;
         Ok(w)
     }
@@ -429,12 +536,13 @@ impl<S: Storage> Writer<S> {
         })
     }
 
-    /// Store a padded dense brick as a new brick (compressed if enabled), or as a constant.
-    fn store_new(&self, idx: usize, data: &[f32], used: [usize; 3]) -> Result<()> {
+    /// Encode a padded dense brick for a new place in the file (compressed if enabled).
+    /// A constant brick gets its LUT entry here and needs no place (None).
+    fn encode_new(&self, idx: usize, data: &[f32], used: [usize; 3]) -> Option<NewBrick> {
         let m = &self.meta;
         if used_constant(data, m.bs, used) {
             self.lut[idx].store(m.datatype.const_entry(data[0]), Relaxed);
-            return Ok(());
+            return None;
         }
         let bb = m.brick_bytes();
         let mut payload = None;
@@ -449,57 +557,141 @@ impl<S: Storage> Writer<S> {
                     .filter(|c| c.len() as f64 <= limit);
             }
         }
-        let put = |bytes: &[u8], tag: u64| -> Result<()> {
-            let off = self.end.fetch_add(bytes.len() as u64, Relaxed);
-            self.s.write_at(off, bytes)?;
+        Some(match payload {
+            Some(c) => (idx, c, 0xC0u64 << 56),
+            None => {
+                let mut b = vec![0u8; data.len() * m.datatype.itemsize()];
+                encode_samples(m.datatype, data, &mut b);
+                (idx, b, 0)
+            }
+        })
+    }
+
+    /// Append `bricks` back to back in this order, so bricks that are read together are next
+    /// to each other in the file. They are written as runs of up to `IO_RUN` bytes, in parallel.
+    fn append(&self, bricks: Vec<NewBrick>) -> Result<()> {
+        let total = bricks.iter().map(|b| b.1.len() as u64).sum();
+        let mut off = self.end.fetch_add(total, Relaxed);
+        let mut runs: Vec<(u64, Vec<u8>)> = vec![];
+        for (idx, bytes, tag) in bricks {
             self.csize[idx].store(bytes.len(), Relaxed);
             self.lut[idx].store(tag | off, Relaxed);
-            Ok(())
-        };
-        match payload {
-            Some(c) => put(&c, 0xC0u64 << 56),
-            None => with_scratch(data.len() * m.datatype.itemsize(), |b| {
-                encode_samples(m.datatype, data, b);
-                put(b, 0)
-            }),
+            off += bytes.len() as u64;
+            match runs.last_mut() {
+                Some((_, run)) if run.len() + bytes.len() <= IO_RUN => {
+                    run.extend_from_slice(&bytes)
+                }
+                _ => runs.push((off - bytes.len() as u64, bytes)),
+            }
         }
+        par_map(runs, |(off, run)| self.s.write_at(off, &run))
+            .into_iter()
+            .collect::<std::io::Result<()>>()?;
+        Ok(())
     }
 
     /// Float value -> storage value (SPEC 4.3). NaN maps to the default value.
-    fn to_storage(&self, v: f32) -> f32 {
+    fn to_storage(&self) -> impl Fn(f32) -> f32 + Sync {
         let (a, b) = self.meta.scale();
         let (imin, imax) = self.meta.datatype.limits();
-        if v.is_nan() {
-            return self.meta.default_storage();
+        let (b, inv, lo, hi) = (b as f32, (1.0 / a) as f32, imin as f32, imax as f32);
+        let default = self.meta.default_storage();
+        move |v: f32| {
+            if v.is_nan() {
+                return default;
+            }
+            rint(((v - b) * inv).clamp(lo, hi) as f64) as f32
         }
-        rint(((v - b as f32) * (1.0 / a) as f32).clamp(imin as f32, imax as f32) as f64) as f32
     }
 
     /// Write float values `data` (C order, shape `shape`) at `start` in LOD 0.
     pub fn write(&mut self, start: [usize; 3], shape: [usize; 3], data: &[f32]) -> Result<()> {
+        if self.meta.datatype.is_int() {
+            self.write_src(start, shape, Src::Scale(data))
+        } else {
+            self.write_src(start, shape, Src::F32(data))
+        }
+    }
+
+    /// Write int8 storage values (no scaling) to an int8 file, as OpenZGY `write` with an int8 buffer.
+    pub fn write_i8(&mut self, start: [usize; 3], shape: [usize; 3], data: &[i8]) -> Result<()> {
+        self.check_type(DataType::Int8)?;
+        self.write_src(start, shape, Src::I8(data))
+    }
+
+    /// Write int16 storage values (no scaling) to an int16 file.
+    pub fn write_i16(&mut self, start: [usize; 3], shape: [usize; 3], data: &[i16]) -> Result<()> {
+        self.check_type(DataType::Int16)?;
+        self.write_src(start, shape, Src::I16(data))
+    }
+
+    fn check_type(&self, dt: DataType) -> Result<()> {
+        if self.meta.datatype != dt {
+            return Err(Error::User(format!(
+                "{} data cannot be written to a {} file",
+                dt.name(),
+                self.meta.datatype.name()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Set every sample of the box `start .. start+shape` in LOD 0 to `value`, as OpenZGY
+    /// `writeconst`. `is_storage`: `value` is a storage value, else a float value.
+    /// Bricks that the box covers completely become Constant bricks with no data.
+    pub fn write_const(
+        &mut self,
+        start: [usize; 3],
+        shape: [usize; 3],
+        value: f32,
+        is_storage: bool,
+    ) -> Result<()> {
+        let dt = self.meta.datatype;
+        let v = match (dt.is_int(), is_storage) {
+            (false, _) => value,
+            (true, false) => self.to_storage()(value),
+            (true, true) => {
+                let (lo, hi) = dt.limits();
+                if value.fract() != 0.0 || !(lo..=hi).contains(&(value as f64)) {
+                    return Err(Error::User(format!(
+                        "storage value {value} is not a {} value",
+                        dt.name()
+                    )));
+                }
+                value
+            }
+        };
+        self.write_src(start, shape, Src::Const(v))
+    }
+
+    /// Write storage values from `src` to the box `start .. start+shape` in LOD 0.
+    fn write_src(&mut self, start: [usize; 3], shape: [usize; 3], src: Src) -> Result<()> {
         let m = &self.meta;
         if self.closed {
             return Err(Error::User("writer is closed".into()));
         }
-        if (0..3).any(|d| start[d] > m.size[d] || shape[d] > m.size[d] - start[d])
-            || data.len() != shape.iter().product()
-        {
+        if (0..3).any(|d| start[d] > m.size[d] || shape[d] > m.size[d] - start[d]) {
             return Err(Error::User(format!(
-                "write of {shape:?} at {start:?} is outside survey {:?} (or data has wrong length)",
+                "write of {shape:?} at {start:?} is outside survey {:?}",
                 m.size
+            )));
+        }
+        let len = match src {
+            Src::F32(d) | Src::Scale(d) => d.len(),
+            Src::I8(d) => d.len(),
+            Src::I16(d) => d.len(),
+            Src::Const(_) => shape.iter().product(),
+        };
+        if len != shape.iter().product() {
+            return Err(Error::User(format!(
+                "data has {len} samples, shape {shape:?} needs {}",
+                shape.iter().product::<usize>()
             )));
         }
         if shape.contains(&0) {
             return Ok(());
         }
         let dt = m.datatype;
-        let converted;
-        let data = if dt.is_int() {
-            converted = data.iter().map(|&v| self.to_storage(v)).collect::<Vec<_>>();
-            &converted[..]
-        } else {
-            data
-        };
         let (bs, size) = (m.bs, m.size);
         let end = [0, 1, 2].map(|d| start[d] + shape[d]);
         // OpenZGY widens its value range by the whole brick-aligned box of an
@@ -516,7 +708,8 @@ impl<S: Storage> Writer<S> {
             }
         }
         let this = &*self;
-        let res = par_map(jobs, |bp| -> Result<(f32, f32)> {
+        let to_storage = self.to_storage();
+        let job = |bp: [usize; 3]| -> Result<((f32, f32), Option<NewBrick>)> {
             let org = [0, 1, 2].map(|d| bp[d] * bs[d]);
             let used = this.used(0, bp);
             // The part of `data` inside this brick (always inside the survey).
@@ -525,6 +718,25 @@ impl<S: Storage> Writer<S> {
             let n = [0, 1, 2].map(|d| hi[d] - lo[d]);
             let idx = this.meta.brick_index(0, bp);
             let pending = this.pending.lock().unwrap().remove(&idx);
+            // Range of the finite float values written (see `unaligned`).
+            let mut range = (f32::INFINITY, f32::NEG_INFINITY);
+            let edge = unaligned && used != bs;
+            // As `store()`: an uncompressed data brick is overwritten in place, not made Constant.
+            let in_place = this.precision.is_none()
+                && matches!(decode_entry(this.lut[idx].load(Relaxed))?, Entry::Normal(_));
+            if let (Src::Const(v), None, true, false) = (src, &pending, n == used, in_place) {
+                this.count(bp, decode_entry(this.lut[idx].load(Relaxed))?, None, v);
+                this.lut[idx].store(dt.const_entry(v), Relaxed);
+                if !dt.is_int() {
+                    let z = if edge { 0.0 } else { v };
+                    for x in [v, z] {
+                        if x.is_finite() {
+                            range = (range.0.min(x), range.1.max(x));
+                        }
+                    }
+                }
+                return Ok((range, None));
+            }
             let mut part = match pending {
                 Some(p) => p,
                 None if n == used => Partial {
@@ -534,27 +746,31 @@ impl<S: Storage> Writer<S> {
                 },
                 None => this.start_brick(idx, bp)?,
             };
-            copy_box(
-                data,
-                shape,
+            let (so, doff) = (
                 [0, 1, 2].map(|d| lo[d] - start[d]),
-                &mut part.data,
-                bs,
                 [0, 1, 2].map(|d| lo[d] - org[d]),
-                n,
             );
+            let dst = &mut part.data;
+            match src {
+                Src::F32(d) => copy_box(d, shape, so, dst, bs, doff, n, |v| v),
+                Src::Scale(d) => copy_box(d, shape, so, dst, bs, doff, n, &to_storage),
+                Src::I8(d) => copy_box(d, shape, so, dst, bs, doff, n, f32::from),
+                Src::I16(d) => copy_box(d, shape, so, dst, bs, doff, n, f32::from),
+                Src::Const(v) => fill_box(dst, bs, doff, n, v),
+            }
             part.count += n.iter().product::<usize>();
-            // Range of the finite float values written (see `unaligned`).
-            let mut range = (f32::INFINITY, f32::NEG_INFINITY);
             if !dt.is_int() {
-                let (src, ss, b0, b1) = if unaligned {
-                    if used != bs {
-                        range = (0.0, 0.0);
+                let (src, ss, b0, b1) = match &src {
+                    _ if unaligned => {
+                        if edge {
+                            range = (0.0, 0.0);
+                        }
+                        (&part.data[..], bs, [0; 3], used)
                     }
-                    (&part.data[..], bs, [0; 3], used)
-                } else {
-                    let b0 = [0, 1, 2].map(|d| lo[d] - start[d]);
-                    (data, shape, b0, [0, 1, 2].map(|d| b0[d] + n[d]))
+                    // A box of n samples, all equal to v.
+                    Src::Const(v) => (std::slice::from_ref(v), [1, 1, 1], [0; 3], [1, 1, 1]),
+                    Src::F32(data) => (*data, shape, so, [0, 1, 2].map(|d| so[d] + n[d])),
+                    _ => unreachable!("float files get F32 or Const"),
                 };
                 for i in b0[0]..b1[0] {
                     for j in b0[1]..b1[1] {
@@ -569,16 +785,23 @@ impl<S: Storage> Writer<S> {
             }
             if part.count < used.iter().product() {
                 this.pending.lock().unwrap().insert(idx, part);
-            } else {
-                this.store(idx, part)?;
+                return Ok((range, None));
             }
-            Ok(range)
-        });
-        for r in res {
-            let (lo, hi) = r?;
-            self.rmin = self.rmin.min(lo);
-            self.rmax = self.rmax.max(hi);
+            Ok((range, this.store(idx, part)?))
+        };
+        // New bricks go to the file in job order (i, j, k), so each brick column of a write
+        // is contiguous.
+        let (mut rmin, mut rmax) = (self.rmin, self.rmax);
+        for chunk in jobs.chunks(batch()) {
+            let mut new = Vec::new();
+            for r in par_map(chunk.to_vec(), job) {
+                let ((lo, hi), b) = r?;
+                (rmin, rmax) = (rmin.min(lo), rmax.max(hi));
+                new.extend(b);
+            }
+            this.append(new)?;
         }
+        (self.rmin, self.rmax) = (rmin, rmax);
         self.written = true;
         Ok(())
     }
@@ -612,21 +835,75 @@ impl<S: Storage> Writer<S> {
         })
     }
 
-    /// Pad and store a LOD-0 brick: in place over an uncompressed brick, else as a new one.
-    fn store(&self, idx: usize, mut p: Partial) -> Result<()> {
+    /// Pad and store a LOD-0 brick in place over an uncompressed brick; else encode it as a
+    /// new brick for `append`.
+    fn store(&self, idx: usize, mut p: Partial) -> Result<Option<NewBrick>> {
         let m = &self.meta;
         let used = self.used(0, p.bp);
         pad_brick(&mut p.data, m.bs, used, m.default_storage());
-        match decode_entry(self.lut[idx].load(Relaxed))? {
+        let prior = decode_entry(self.lut[idx].load(Relaxed))?;
+        self.count(p.bp, prior, Some(&p.data), 0.0);
+        match prior {
             Entry::Normal(off) if self.precision.is_none() => {
                 with_scratch(p.data.len() * m.datatype.itemsize(), |b| {
                     encode_samples(m.datatype, &p.data, b);
                     self.s.write_at(off, b)
-                })?
+                })?;
+                Ok(None)
             }
-            _ => self.store_new(idx, &p.data, used)?,
+            _ => Ok(self.encode_new(idx, &p.data, used)),
         }
-        Ok(())
+    }
+
+    /// Int files: count the in-survey samples of LOD-0 brick `bp` (storage values `data`, or
+    /// all `v`) that is being stored over LUT entry `prior`.
+    fn count(&self, bp: [usize; 3], prior: Entry, data: Option<&[f32]>, v: f32) {
+        if self.counted.is_empty() {
+            return;
+        }
+        let m = &self.meta;
+        let (bs, used, base) = (m.bs, self.used(0, bp), m.datatype.limits().0 as i64);
+        let block = &self.counted[bp[0] / 2 * m.lodsizes[0][1].div_ceil(2) + bp[1] / 2];
+        if !matches!(prior, Entry::Missing) {
+            block.lock().unwrap().1 = true;
+            return;
+        }
+        let acc = match data {
+            None => {
+                let mut acc = IntAcc::EMPTY;
+                acc.add(
+                    v as i64,
+                    used.iter().product::<usize>() as i64,
+                    &self.hbins,
+                    base,
+                );
+                acc
+            }
+            Some(d) => {
+                let mut counts = vec![0u32; self.hbins.len()];
+                for i in 0..used[0] {
+                    for j in 0..used[1] {
+                        let o = (i * bs[1] + j) * bs[2];
+                        for &v in &d[o..o + used[2]] {
+                            counts[(v as i64 - base) as usize] += 1;
+                        }
+                    }
+                }
+                self.int_acc(&counts)
+            }
+        };
+        block.lock().unwrap().0.merge(&acc);
+    }
+
+    /// Exact statistics and histogram of int storage values from their counts (`counts[n]` =
+    /// samples of value imin + n). Counting is faster than summing per sample.
+    fn int_acc(&self, counts: &[u32]) -> IntAcc {
+        let base = self.meta.datatype.limits().0 as i64;
+        let mut acc = IntAcc::EMPTY;
+        for (n, &c) in counts.iter().enumerate().filter(|c| *c.1 > 0) {
+            acc.add(base + n as i64, c as i64, &self.hbins, base);
+        }
+        acc
     }
 
     /// Store the incomplete bricks, generate LODs, statistics and histogram, write
@@ -637,10 +914,23 @@ impl<S: Storage> Writer<S> {
             return Ok(());
         }
         self.closed = true;
-        let parts = std::mem::take(&mut *self.pending.lock().unwrap());
-        par_map(parts.into_iter().collect(), |(idx, p)| self.store(idx, p))
+        let mut parts: Vec<_> = std::mem::take(&mut *self.pending.lock().unwrap())
             .into_iter()
-            .collect::<Result<()>>()?;
+            .collect();
+        parts.sort_unstable_by_key(|(_, p)| p.bp);
+        let mut parts = parts.into_iter().peekable();
+        while parts.peek().is_some() {
+            let new = par_map(parts.by_ref().take(batch()).collect(), |(idx, p)| {
+                self.store(idx, p)
+            });
+            self.append(
+                new.into_iter()
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            )?;
+        }
         if self.written {
             self.finalize()?;
         }
@@ -704,51 +994,64 @@ impl<S: Storage> Writer<S> {
         };
         let binner = Binner::new(hmin, hmax, !dt.is_int());
 
-        // Pass A: statistics and histogram per LOD-0 column block (2x2 bricks, full depth).
-        let bs = m.bs;
+        // Pass A: statistics and histogram of each LOD-0 brick, the stored bricks read in file
+        // order with joined reads. Per-brick statistics are merged below in a fixed order.
+        // Int files count the stored bricks of a block when they are stored; only missing
+        // bricks, and blocks with a brick stored twice, are counted here.
         let ls0 = m.lodsizes[0];
-        let cols: Vec<[usize; 2]> = (0..ls0[0].div_ceil(2))
-            .flat_map(|i| (0..ls0[1].div_ceil(2)).map(move |j| [i, j]))
+        let nbj = ls0[1].div_ceil(2);
+        let block = |bp: [usize; 3]| bp[0] / 2 * nbj + bp[1] / 2;
+        let counted: Vec<(IntAcc, bool)> = self
+            .counted
+            .iter()
+            .map(|c| c.lock().unwrap().clone())
             .collect();
-        let this = self;
-        let lut = this.lut_fn();
-        let blocks = par_map(cols, |[ci, cj]| -> Result<(u64, Stats, [u64; HIST_BINS])> {
-            let mut st = Stats::EMPTY;
-            let mut h = [0u64; HIST_BINS];
-            for bi in 2 * ci..(2 * ci + 2).min(ls0[0]) {
-                for bj in 2 * cj..(2 * cj + 2).min(ls0[1]) {
-                    for bk in 0..ls0[2] {
-                        let bp = [bi, bj, bk];
-                        let used = this.used(0, bp);
-                        let (raw, cs) = lut(m.brick_index(0, bp));
-                        match load_brick(m, &this.s, decode_entry(raw)?, cs)? {
-                            Brick::Const(v) => {
-                                let n = used.iter().product::<usize>();
-                                st.add(v, n as i64);
-                                if let Some(b) = binner.bin(v) {
-                                    h[b] += n as u64;
-                                }
-                            }
-                            Brick::Dense(d) => {
-                                for i in 0..used[0] {
-                                    for j in 0..used[1] {
-                                        let o = (i * bs[1] + j) * bs[2];
-                                        for &v in &d[o..o + used[2]] {
-                                            st.add(v, 1);
-                                            if let Some(b) = binner.bin(v) {
-                                                h[b] += 1;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+        let all: Vec<[usize; 3]> = (0..ls0[0])
+            .flat_map(|i| (0..ls0[1]).flat_map(move |j| (0..ls0[2]).map(move |k| [i, j, k])))
+            .collect();
+        let (bricks, entries): (Vec<_>, Vec<_>) = all
+            .iter()
+            .copied()
+            .zip(self.entries(&all)?)
+            .filter(|(bp, (e, _))| {
+                counted.is_empty() || counted[block(*bp)].1 || matches!(e, Entry::Missing)
+            })
+            .unzip();
+        drop(all);
+        let at: Vec<_> = entries
+            .iter()
+            .map(|&(e, cs)| stored_range(m, e, cs))
+            .collect();
+        let stats: Vec<Mutex<Stats>> = bricks.iter().map(|_| Mutex::new(Stats::EMPTY)).collect();
+        let hists: Vec<Mutex<[u64; HIST_BINS]>> = (0..ls0[0].div_ceil(2) * nbj)
+            .map(|_| Mutex::new([0; HIST_BINS]))
+            .collect();
+        fetch(&self.s, &at, IO_RUN, |n, bytes| {
+            let bp = bricks[n];
+            let (st, h) = self.brick_stats(bp, entries[n].0, bytes, &binner)?;
+            *stats[n].lock().unwrap() = st;
+            let mut acc = hists[block(bp)].lock().unwrap();
+            acc.iter_mut().zip(&h).for_each(|(a, b)| *a += b);
+            Ok(())
+        })?;
+        let mut blocks: Vec<(u64, Stats, [u64; HIST_BINS])> = hists
+            .into_iter()
+            .enumerate()
+            .map(|(b, h)| {
+                let mut h = h.into_inner().unwrap();
+                let mut st = Stats::EMPTY;
+                if let Some((acc, false)) = counted.get(b) {
+                    st = acc.stats();
+                    h.iter_mut().zip(&acc.h).for_each(|(a, b)| *a += b);
                 }
-            }
-            Ok((morton(ci, cj), st, h))
-        });
-        let mut blocks = blocks.into_iter().collect::<Result<Vec<_>>>()?;
+                (morton(b / nbj, b % nbj), st, h)
+            })
+            .collect();
+        // Bricks are in (i, j, k) order, so each block merges its bricks in a fixed order.
+        for (n, bp) in bricks.iter().enumerate() {
+            blocks[block(*bp)].1.merge(&stats[n].lock().unwrap());
+        }
+        drop(stats);
         blocks.sort_unstable_by_key(|b| b.0);
         let mut st = Stats::EMPTY;
         let mut bins = [0u64; HIST_BINS];
@@ -758,42 +1061,212 @@ impl<S: Storage> Writer<S> {
             bins.iter_mut().zip(h).for_each(|(a, b)| *a += b);
             cum.push(bins);
         }
+        let (imin, imax) = dt.limits();
+        let factor = (HIST_BINS - 1) as f64 / (hmax - hmin);
         let lods = Lods {
             codes: blocks.iter().map(|b| b.0).collect(),
             cum,
-            hmin,
-            hmax,
+            factor,
+            offset: -hmin * factor,
+            int_bins: if dt.is_int() {
+                (imin as i32..=imax as i32)
+                    .map(|v| weight_bin(v as f64, factor, -hmin * factor) as u8)
+                    .collect()
+            } else {
+                vec![]
+            },
         };
-
-        // LOD >= 1 as an octree from the top brick down.
         if m.nlods() > 1 {
-            self.build(m.nlods() - 1, [0, 0, 0], &lods)?;
+            self.build_lods(&lods)?;
         }
-
         Ok((st, bins, hmin, hmax))
     }
 
-    /// Build brick `bp` at `lod` (>= 1) from its children, store it, and return
-    /// its decimated octant for the parent (Missing at the top LOD).
-    fn build(&self, lod: usize, bp: [usize; 3], lods: &Lods) -> Result<Oct> {
+    /// LUT entry and compressed size of LOD-0 bricks.
+    fn entries(&self, bricks: &[[usize; 3]]) -> Result<Vec<(Entry, usize)>> {
+        let lut = self.lut_fn();
+        bricks
+            .iter()
+            .map(|&bp| {
+                let (raw, cs) = lut(self.meta.brick_index(0, bp));
+                Ok((decode_entry(raw)?, cs))
+            })
+            .collect()
+    }
+
+    /// Statistics and histogram of the in-survey samples of LOD-0 brick `bp`; `bytes` is its
+    /// stored data (empty for missing and constant bricks). Int bricks are measured on the
+    /// raw storage values with exact integer sums.
+    fn brick_stats(
+        &self,
+        bp: [usize; 3],
+        entry: Entry,
+        bytes: &[u8],
+        binner: &Binner,
+    ) -> Result<(Stats, [u64; HIST_BINS])> {
         let m = &self.meta;
-        let (bs, half) = (m.bs, m.bs.map(|n| n / 2));
-        let cl = m.lodsizes[lod - 1];
-        let kids: Vec<[usize; 3]> = (0..8)
-            .map(|n| [0, 1, 2].map(|d| 2 * bp[d] + ((n >> (2 - d)) & 1)))
-            .collect();
-        let octs = par_map(kids.clone(), |c| -> Result<Oct> {
-            if (0..3).any(|d| c[d] >= cl[d]) {
-                Ok(Oct::Missing)
-            } else if lod == 1 {
-                self.leaf(c, lods)
-            } else {
-                self.build(lod - 1, c, lods)
+        let (bs, used, dt) = (m.bs, self.used(0, bp), m.datatype);
+        let n = used.iter().product::<usize>();
+        let mut st = Stats::EMPTY;
+        let mut h = [0u64; HIST_BINS];
+        let rows = (0..used[0]).flat_map(|i| (0..used[1]).map(move |j| (i * bs[1] + j) * bs[2]));
+        if bytes.is_empty() {
+            let Brick::Const(v) = load_or_decode(m, &self.s, entry, bytes)? else {
+                unreachable!("a brick without data is missing or constant")
+            };
+            st.add(v, n as i64);
+            if let Some(b) = binner.bin(v) {
+                h[b] += n as u64;
             }
+        } else if let (Entry::Normal(_), true) = (entry, dt.is_int()) {
+            let mut counts = vec![0u32; self.hbins.len()];
+            for o in rows {
+                if dt == DataType::Int8 {
+                    for &x in &bytes[o..o + used[2]] {
+                        counts[(x as i8 as i32 + 128) as usize] += 1;
+                    }
+                } else {
+                    for x in bytes[2 * o..2 * (o + used[2])].as_chunks::<2>().0 {
+                        counts[(i16::from_le_bytes(*x) as i32 + 32768) as usize] += 1;
+                    }
+                }
+            }
+            let acc = self.int_acc(&counts);
+            (st, h) = (acc.stats(), acc.h);
+        } else {
+            let d = decode_brick(m, entry, bytes)?;
+            for o in rows {
+                for &v in &d[o..o + used[2]] {
+                    st.add(v, 1);
+                    if let Some(b) = binner.bin(v) {
+                        h[b] += 1;
+                    }
+                }
+            }
+        }
+        Ok((st, h))
+    }
+
+    /// LOD 1 and up (SPEC 5.3), the same bricks as the OpenZGY/Python octree, made as rows of
+    /// brick columns. A LOD-L column (i, j) is bricks (i, j, all k), made from LOD L-1 columns
+    /// (2i..2i+1, 2j..2j+1). LOD-1 rows are made in order from LOD-0 columns read with joined
+    /// reads, so a file written in inline order is read about sequentially. Each higher LOD
+    /// holds one row of decimated columns until the row after it is done.
+    fn build_lods(&self, lods: &Lods) -> Result<()> {
+        let m = &self.meta;
+        let top = m.nlods() - 1;
+        let mut held: Vec<Option<Vec<Vec<Oct>>>> = (0..top).map(|_| None).collect();
+        for r1 in 0..m.lodsizes[1][0] {
+            let (mut lod, mut r) = (1, r1);
+            let mut row = self.lod_row(1, r1, [None, None], lods)?;
+            while lod < top {
+                if r % 2 == 0 && r + 1 < m.lodsizes[lod][0] {
+                    held[lod] = Some(row);
+                    break;
+                }
+                let first = held[lod].take();
+                let below = match &first {
+                    Some(f) => [Some(&f[..]), Some(&row[..])],
+                    None => [Some(&row[..]), None],
+                };
+                let next = self.lod_row(lod + 1, r / 2, below, lods)?;
+                (row, lod, r) = (next, lod + 1, r / 2);
+            }
+        }
+        Ok(())
+    }
+
+    /// Make and store row `r` of LOD `lod` (>= 1). `below` = LOD lod-1 rows 2r and 2r+1 as
+    /// decimated columns (for LOD 1 the LOD-0 columns are read here). Returns the decimated
+    /// columns of this row for the next LOD.
+    fn lod_row(
+        &self,
+        lod: usize,
+        r: usize,
+        below: [Option<&[Vec<Oct>]>; 2],
+        lods: &Lods,
+    ) -> Result<Vec<Vec<Oct>>> {
+        let [_, nj, nk] = self.meta.lodsizes[lod];
+        par_map((0..nj).collect(), |j| -> Result<Vec<Oct>> {
+            let read;
+            let cols: [[&[Oct]; 2]; 2] = if lod == 1 {
+                read = self.leaf_columns(r, j, lods)?;
+                [0, 1].map(|a| [0, 1].map(|b| &read[a][b][..]))
+            } else {
+                [0, 1].map(|a| {
+                    [0, 1].map(|b| {
+                        below[a]
+                            .and_then(|row| row.get(2 * j + b))
+                            .map_or(&[][..], |c| &c[..])
+                    })
+                })
+            };
+            let (mut out, mut new) = (Vec::with_capacity(nk), Vec::new());
+            for k in 0..nk {
+                let octs: [&Oct; 8] = std::array::from_fn(|n| {
+                    cols[n >> 2][(n >> 1) & 1]
+                        .get(2 * k + (n & 1))
+                        .unwrap_or(&Oct::Missing)
+                });
+                let (o, b) = self.lod_brick(lod, [r, j, k], octs, lods)?;
+                out.push(o);
+                new.extend(b);
+            }
+            self.append(new)?;
+            Ok(out)
         })
         .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+        .collect()
+    }
 
+    /// Read LOD-0 columns (2r..2r+1, 2j..2j+1) and decimate their bricks for LOD-1 column (r, j).
+    /// Columns outside the survey are empty.
+    fn leaf_columns(&self, r: usize, j: usize, lods: &Lods) -> Result<[[Vec<Oct>; 2]; 2]> {
+        let m = &self.meta;
+        let ls0 = m.lodsizes[0];
+        let mut bricks = vec![];
+        for i in [2 * r, 2 * r + 1].into_iter().filter(|&i| i < ls0[0]) {
+            for jj in [2 * j, 2 * j + 1].into_iter().filter(|&jj| jj < ls0[1]) {
+                bricks.extend((0..ls0[2]).map(|k| [i, jj, k]));
+            }
+        }
+        let entries = self.entries(&bricks)?;
+        let at: Vec<_> = entries
+            .iter()
+            .map(|&(e, cs)| stored_range(m, e, cs))
+            .collect();
+        let octs: Vec<Mutex<Oct>> = bricks.iter().map(|_| Mutex::new(Oct::Missing)).collect();
+        let hist = lods.hist(0, r, j);
+        fetch(&self.s, &at, IO_RUN, |n, bytes| {
+            *octs[n].lock().unwrap() = match load_or_decode(m, &self.s, entries[n].0, bytes)? {
+                Brick::Const(v) => Oct::Const(v),
+                Brick::Dense(mut d) => {
+                    // Re-pad: lossy ZFP padding is not an exact copy of the last plane.
+                    pad_brick(&mut d, m.bs, self.used(0, bricks[n]), m.default_storage());
+                    Oct::Dense(self.decimate(&d, hist, lods))
+                }
+            };
+            Ok(())
+        })?;
+        let mut out: [[Vec<Oct>; 2]; 2] = Default::default();
+        for (bp, o) in bricks.iter().zip(octs) {
+            out[bp[0] - 2 * r][bp[1] - 2 * j].push(o.into_inner().unwrap());
+        }
+        Ok(out)
+    }
+
+    /// Make LOD `lod` (>= 1) brick `bp` from the decimated octants of its 8 children
+    /// (index n: i bit 4, j bit 2, k bit 1), as in OpenZGY/Python. Returns its decimated
+    /// octant for the parent (Missing at the top LOD) and the brick to append, if any.
+    fn lod_brick(
+        &self,
+        lod: usize,
+        bp: [usize; 3],
+        octs: [&Oct; 8],
+        lods: &Lods,
+    ) -> Result<(Oct, Option<NewBrick>)> {
+        let m = &self.meta;
+        let (bs, half) = (m.bs, m.bs.map(|n| n / 2));
         let idx = m.brick_index(lod, bp);
         let consts: Vec<f32> = octs
             .iter()
@@ -810,87 +1283,109 @@ impl<S: Storage> Writer<S> {
             && consts.iter().all(same)
         {
             self.lut[idx].store(m.datatype.const_entry(consts[0]), Relaxed);
-            return Ok(if lod + 1 < m.nlods() {
+            let o = if lod + 1 < m.nlods() {
                 Oct::Const(consts[0])
             } else {
                 Oct::Missing
-            });
+            };
+            return Ok((o, None));
         }
         let default = m.default_storage();
         let mut brick = vec![default; bs.iter().product()];
-        for (c, o) in kids.iter().zip(&octs) {
-            let off = [0, 1, 2].map(|d| (c[d] & 1) * half[d]);
+        for (n, o) in octs.iter().enumerate() {
+            let bit = [n >> 2, (n >> 1) & 1, n & 1];
+            let off = [0, 1, 2].map(|d| bit[d] * half[d]);
             match o {
                 Oct::Missing => {}
                 Oct::Const(v) => fill_box(&mut brick, bs, off, half, *v),
-                Oct::Dense(d) => copy_box(d, half, [0; 3], &mut brick, bs, off, half),
+                Oct::Dense(d) => copy_box(d, half, [0; 3], &mut brick, bs, off, half, |v| v),
             }
         }
         let used = self.used(lod, bp);
         pad_brick(&mut brick, bs, used, default);
-        self.store_new(idx, &brick, used)?;
-        Ok(if lod + 1 < m.nlods() {
+        let new = self.encode_new(idx, &brick, used);
+        let o = if lod + 1 < m.nlods() {
             Oct::Dense(self.decimate(&brick, lods.hist(lod, bp[0] / 2, bp[1] / 2), lods))
         } else {
             Oct::Missing
-        })
-    }
-
-    /// Read a LOD-0 brick and decimate it for its LOD-1 parent.
-    fn leaf(&self, bp: [usize; 3], lods: &Lods) -> Result<Oct> {
-        let m = &self.meta;
-        let (raw, cs) = self.lut_fn()(m.brick_index(0, bp));
-        Ok(match load_brick(m, &self.s, decode_entry(raw)?, cs)? {
-            Brick::Const(v) => Oct::Const(v),
-            Brick::Dense(mut d) => {
-                // Re-pad: lossy ZFP padding is not an exact copy of the last plane.
-                pad_brick(&mut d, m.bs, self.used(0, bp), m.default_storage());
-                Oct::Dense(self.decimate(&d, lods.hist(0, bp[0] / 2, bp[1] / 2), lods))
-            }
-        })
+        };
+        Ok((o, new))
     }
 
     /// WeightedAverage 2x2x2 decimation (SPEC 5.3.1).
     fn decimate(&self, x: &[f32], hist: &[u64; HIST_BINS], lods: &Lods) -> Vec<f32> {
-        let bs = self.meta.bs;
-        let h = bs.map(|n| n / 2);
-        let is_int = self.meta.datatype.is_int();
-        let (imin, imax) = self.meta.datatype.limits();
-        let factor = (HIST_BINS - 1) as f64 / (lods.hmax - lods.hmin);
-        let offset = -lods.hmin * factor;
         let wtab: Vec<f64> = hist.iter().map(|&c| 1.0 / c.max(1) as f64).collect();
-        let weight = |v: f32| -> (f64, f64) {
-            if !v.is_finite() {
-                return (0.0, 0.0);
-            }
-            let v = v as f64;
-            let bin = rint(v * factor + offset).clamp(0.0, (HIST_BINS - 1) as f64) as usize;
-            let w = wtab[bin];
-            (v * w, w)
-        };
-        let mut out = vec![0f32; h.iter().product()];
-        let (s0, s1) = (bs[1] * bs[2], bs[2]);
-        for i in 0..h[0] {
-            for j in 0..h[1] {
-                for k in 0..h[2] {
-                    let base = 2 * i * s0 + 2 * j * s1 + 2 * k;
-                    let g = [0, 1, s1, s1 + 1, s0, s0 + 1, s0 + s1, s0 + s1 + 1]
-                        .map(|o| weight(x[base + o]));
-                    let num = ((g[0].0 + g[1].0) + (g[2].0 + g[3].0))
-                        + ((g[4].0 + g[5].0) + (g[6].0 + g[7].0));
-                    let den = ((g[0].1 + g[1].1) + (g[2].1 + g[3].1))
-                        + ((g[4].1 + g[5].1) + (g[6].1 + g[7].1));
-                    let r = if den == 0.0 { 0.0 } else { num / den };
-                    out[(i * h[1] + j) * h[2] + k] = if is_int {
-                        rint(r.clamp(imin, imax)) as f32
-                    } else {
-                        r as f32
-                    };
-                }
+        let bs = self.meta.bs;
+        if self.meta.datatype.is_int() {
+            let (imin, imax) = self.meta.datatype.limits();
+            let base = imin as i32;
+            decimate_with(
+                x,
+                bs,
+                |v| {
+                    let w = wtab[lods.int_bins[(v as i32 - base) as usize] as usize];
+                    (v as f64 * w, w)
+                },
+                |r| rint(r.clamp(imin, imax)) as f32,
+            )
+        } else {
+            decimate_with(
+                x,
+                bs,
+                |v| {
+                    if !v.is_finite() {
+                        return (0.0, 0.0);
+                    }
+                    let v = v as f64;
+                    let w = wtab[weight_bin(v, lods.factor, lods.offset)];
+                    (v * w, w)
+                },
+                |r| r as f32,
+            )
+        }
+    }
+}
+
+/// A brick from its stored data `bytes` (empty for missing and constant bricks).
+fn load_or_decode(m: &Meta, s: &dyn Storage, entry: Entry, bytes: &[u8]) -> Result<Brick> {
+    if bytes.is_empty() {
+        load_brick(m, s, entry, 0)
+    } else {
+        Ok(Brick::Dense(decode_brick(m, entry, bytes)?))
+    }
+}
+
+/// Histogram bin of value `v` for WeightedAverage (SPEC 5.3.1).
+fn weight_bin(v: f64, factor: f64, offset: f64) -> usize {
+    rint(v * factor + offset).clamp(0.0, (HIST_BINS - 1) as f64) as usize
+}
+
+/// 2x2x2 weighted average of brick `x` (shape `bs`): `weight(v)` = (v*w, w); `finish` maps
+/// num/den to the output value.
+fn decimate_with(
+    x: &[f32],
+    bs: [usize; 3],
+    weight: impl Fn(f32) -> (f64, f64),
+    finish: impl Fn(f64) -> f32,
+) -> Vec<f32> {
+    let h = bs.map(|n| n / 2);
+    let mut out = vec![0f32; h.iter().product()];
+    let (s0, s1) = (bs[1] * bs[2], bs[2]);
+    for i in 0..h[0] {
+        for j in 0..h[1] {
+            for k in 0..h[2] {
+                let base = 2 * i * s0 + 2 * j * s1 + 2 * k;
+                let g = [0, 1, s1, s1 + 1, s0, s0 + 1, s0 + s1, s0 + s1 + 1]
+                    .map(|o| weight(x[base + o]));
+                let num = ((g[0].0 + g[1].0) + (g[2].0 + g[3].0))
+                    + ((g[4].0 + g[5].0) + (g[6].0 + g[7].0));
+                let den = ((g[0].1 + g[1].1) + (g[2].1 + g[3].1))
+                    + ((g[4].1 + g[5].1) + (g[6].1 + g[7].1));
+                out[(i * h[1] + j) * h[2] + k] = finish(if den == 0.0 { 0.0 } else { num / den });
             }
         }
-        out
     }
+    out
 }
 
 impl<S: Storage> Drop for Writer<S> {
@@ -902,15 +1397,18 @@ impl<S: Storage> Drop for Writer<S> {
     }
 }
 
-/// Copy box `n` from `src` (shape `ss`, at `so`) to `dst` (shape `ds`, at `doff`).
-fn copy_box(
-    src: &[f32],
+/// Copy box `n` from `src` (shape `ss`, at `so`) to `dst` (shape `ds`, at `doff`), mapping
+/// each sample with `f`.
+#[allow(clippy::too_many_arguments)]
+fn copy_box<T: Copy>(
+    src: &[T],
     ss: [usize; 3],
     so: [usize; 3],
     dst: &mut [f32],
     ds: [usize; 3],
     doff: [usize; 3],
     n: [usize; 3],
+    f: impl Fn(T) -> f32,
 ) {
     if n.contains(&0) {
         return;
@@ -919,7 +1417,9 @@ fn copy_box(
         for j in 0..n[1] {
             let s = ((so[0] + i) * ss[1] + so[1] + j) * ss[2] + so[2];
             let d = ((doff[0] + i) * ds[1] + doff[1] + j) * ds[2] + doff[2];
-            dst[d..d + n[2]].copy_from_slice(&src[s..s + n[2]]);
+            for (o, &v) in dst[d..d + n[2]].iter_mut().zip(&src[s..s + n[2]]) {
+                *o = f(v);
+            }
         }
     }
 }

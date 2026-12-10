@@ -566,12 +566,17 @@ nothing stores the brick uncompressed.
 
 ### 5.4 Recommended LOD implementation for a Rust writer
 1. After all LOD-0 writes: pass A (parallel over LOD-0 column blocks): read each block back as stored
-   (decode ZFP), accumulate per-block statistics and histogram `h0` (6).
+   (decode ZFP), accumulate per-block statistics and histogram `h0` (6). Int files can instead count each
+   LOD-0 brick when it is stored (the histogram range is fixed, 6.2) and read back only blocks with a brick
+   stored twice; zgyfast does this.
 2. Bit-exact OpenZGY/Python: per output column use the Morton prefix histogram (5.3.3).
    Simpler and equally valid: use the full histogram `Σ h0` for every level.
 3. Octree pass per level L = 0 .. nlods-2 (parallel over output bricks): for each LOD L+1 brick take its
    8 children (padded per 4.2; children outside the survey = default value); if all are constant with one
    value → Constant entry; else WeightedAverage (5.3.1) → constant test (4.5) → pad (4.2) → store.
+   zgyfast makes LOD 1 one row of brick columns at a time from LOD-0 columns read in large joined reads,
+   and keeps one row of decimated columns per higher LOD; on a network file system large sequential reads
+   are much faster than one read per brick (measured on BeeGFS: 16 MiB 1.1 GB/s, random 256 KiB 39 MB/s).
 4. Statistics and histogram never use LOD ≥ 1 data.
 
 ### 5.5 Physical order of LOD bricks written by Python (informative)

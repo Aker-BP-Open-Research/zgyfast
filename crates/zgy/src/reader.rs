@@ -56,7 +56,7 @@ fn v1_index(c: usize) -> usize {
 }
 
 /// Decode the bytes of one whole stored brick (storage domain).
-fn decode_brick(m: &Meta, entry: Entry, bytes: &[u8]) -> Result<Vec<f32>> {
+pub(crate) fn decode_brick(m: &Meta, entry: Entry, bytes: &[u8]) -> Result<Vec<f32>> {
     if let Entry::Compressed(_) = entry {
         let (v, shape) = zgy_zfp::decompress(bytes)?;
         if shape != m.bs {
@@ -93,6 +93,11 @@ fn brick_need(
     }
 }
 
+/// Byte range (offset, length) of the stored data of a brick; (0, 0) if it has none.
+pub(crate) fn stored_range(m: &Meta, entry: Entry, csize: usize) -> (u64, usize) {
+    brick_need(m, None, 0, entry, csize).1
+}
+
 /// Read and decode one whole brick (storage domain).
 pub(crate) fn load_brick(m: &Meta, s: &dyn Storage, entry: Entry, csize: usize) -> Result<Brick> {
     Ok(match brick_need(m, None, 0, entry, csize) {
@@ -119,17 +124,18 @@ enum Need {
 /// Read the byte ranges `at` (offset, length) and call `f(i, bytes of at[i])` for each, in
 /// parallel. A range of length 0 is not read (`f` gets no bytes). Nearby ranges are read
 /// together: a range joins the run before it (by offset) while the run reads at most
-/// twice the bytes it needs and at most `s.join_limit()` bytes. With `s.io_threads()`, those
+/// twice the bytes it needs and at most `limit` bytes. With `s.io_threads()`, those
 /// threads read the runs and rayon decodes the ranges of each run as soon as it arrives.
 /// `f` must not call `with_scratch` or start parallel work.
-fn fetch(
+pub(crate) fn fetch(
     s: &dyn Storage,
     at: &[(u64, usize)],
+    limit: usize,
     f: impl Fn(usize, &[u8]) -> Result<()> + Sync + Send,
 ) -> Result<()> {
     let mut order: Vec<usize> = (0..at.len()).collect();
     order.sort_unstable_by_key(|&i| (at[i].1 > 0, at[i].0));
-    let limit = s.join_limit() as u64;
+    let limit = limit as u64;
     // Runs: (start, end, bytes needed, ranges).
     let mut runs: Vec<(u64, u64, u64, Vec<usize>)> = vec![];
     for i in order {
@@ -343,7 +349,7 @@ pub(crate) fn read_region(
         at.push(range);
     }
     let ptr = OutPtr(out.as_mut_ptr());
-    fetch(s, &at, |i, bytes| -> Result<()> {
+    fetch(s, &at, s.join_limit(), |i, bytes| -> Result<()> {
         #[allow(clippy::redundant_locals)] // capture the Send wrapper, not its raw pointer field
         let ptr = ptr;
         let (org, lo, hi, idx, whole, need) = &jobs[i];
@@ -542,43 +548,48 @@ impl<S: Storage> Reader<S> {
             }
         }
         let ptr = OutPtr(out.as_mut_ptr());
-        fetch(&self.s, &at, |n, bytes| -> Result<()> {
-            #[allow(clippy::redundant_locals)]
-            // capture the Send wrapper, not its raw pointer field
-            let ptr = ptr;
-            let (bp, ps, idx, need) = &jobs[n];
-            let lo = k0.max(bp[2] * bs[2]);
-            let hi = (k0 + nk).min((bp[2] + 1) * bs[2]);
-            // SAFETY: each (trace, brick) pair writes its own run of `out`; runs are disjoint.
-            let dst = |p: usize| unsafe {
-                std::slice::from_raw_parts_mut(ptr.0.add(p * nk + lo - k0), hi - lo)
-            };
-            // ponytail: always loads whole bricks (ZFP needs it); per-trace byte reads
-            // would read less from uncompressed files with few traces per brick.
-            let data = match need {
-                Need::Const(v) => {
-                    let v = v * a + b;
-                    ps.iter().for_each(|&p| dst(p).fill(v));
-                    return Ok(());
+        fetch(
+            &self.s,
+            &at,
+            self.s.join_limit(),
+            |n, bytes| -> Result<()> {
+                #[allow(clippy::redundant_locals)]
+                // capture the Send wrapper, not its raw pointer field
+                let ptr = ptr;
+                let (bp, ps, idx, need) = &jobs[n];
+                let lo = k0.max(bp[2] * bs[2]);
+                let hi = (k0 + nk).min((bp[2] + 1) * bs[2]);
+                // SAFETY: each (trace, brick) pair writes its own run of `out`; runs are disjoint.
+                let dst = |p: usize| unsafe {
+                    std::slice::from_raw_parts_mut(ptr.0.add(p * nk + lo - k0), hi - lo)
+                };
+                // ponytail: always loads whole bricks (ZFP needs it); per-trace byte reads
+                // would read less from uncompressed files with few traces per brick.
+                let data = match need {
+                    Need::Const(v) => {
+                        let v = v * a + b;
+                        ps.iter().for_each(|&p| dst(p).fill(v));
+                        return Ok(());
+                    }
+                    Need::Hit(v) => v.clone(),
+                    Need::Whole(entry) => {
+                        let v = Arc::new(decode_brick(m, *entry, bytes)?);
+                        self.cache.insert(*idx, v.clone());
+                        v
+                    }
+                    Need::Span(_) => unreachable!(),
+                };
+                let base = lo - bp[2] * bs[2];
+                for &p in ps.iter() {
+                    let [i, j] = traces[p];
+                    let o = ((i % bs[0]) * bs[1] + j % bs[1]) * bs[2] + base;
+                    for (d, &s) in dst(p).iter_mut().zip(&data[o..o + hi - lo]) {
+                        *d = s * a + b;
+                    }
                 }
-                Need::Hit(v) => v.clone(),
-                Need::Whole(entry) => {
-                    let v = Arc::new(decode_brick(m, *entry, bytes)?);
-                    self.cache.insert(*idx, v.clone());
-                    v
-                }
-                Need::Span(_) => unreachable!(),
-            };
-            let base = lo - bp[2] * bs[2];
-            for &p in ps.iter() {
-                let [i, j] = traces[p];
-                let o = ((i % bs[0]) * bs[1] + j % bs[1]) * bs[2] + base;
-                for (d, &s) in dst(p).iter_mut().zip(&data[o..o + hi - lo]) {
-                    *d = s * a + b;
-                }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok(out)
     }
 

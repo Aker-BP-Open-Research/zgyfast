@@ -104,6 +104,10 @@ at any LOD as a float32 array. The `size`, `nlods`, `corners`, `statistics` and
 any list of traces (`ij` int array, shape (n, 2)), for example along a polyline;
 each brick is decoded once and all bricks are read in parallel. `zgyfast.ZgyWriter` is the matching
 writer; call `close()` to finish the file, or `discard()` to delete the `.tmp` file.
+`ZgyWriter.writeconst(start, value, size, is_storage=False)` sets a box to one value, as OpenZGY
+`writeconst`; bricks that the box covers completely are stored as constants, with no sample data.
+`ZgyWriter.write(start, data)` takes float32 values, or for int8/int16 files also an array of that
+type with storage values (no scaling, 1 or 2 bytes per sample instead of 4).
 
 ### Azure Blob and other http(s) storage
 

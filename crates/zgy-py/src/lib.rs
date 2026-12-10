@@ -23,6 +23,24 @@ fn closed() -> PyErr {
 
 type T3<T> = (T, T, T);
 
+/// Array argument of `ZgyWriter.write`.
+#[derive(FromPyObject)]
+enum Samples<'py> {
+    F32(PyReadonlyArray3<'py, f32>),
+    I8(PyReadonlyArray3<'py, i8>),
+    I16(PyReadonlyArray3<'py, i16>),
+}
+
+fn contiguous<'a, T: numpy::Element>(
+    a: &'a PyReadonlyArray3<'_, T>,
+) -> PyResult<(&'a [T], [usize; 3])> {
+    let s = a.shape();
+    let slice = a
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("data must be C-contiguous"))?;
+    Ok((slice, [s[0], s[1], s[2]]))
+}
+
 #[pyclass(frozen)]
 struct ZgyReader {
     r: RwLock<Option<zgy::Reader<Box<dyn zgy::Storage>>>>,
@@ -237,21 +255,50 @@ impl ZgyWriter {
         })
     }
 
-    /// Write a C-contiguous float32 array at `start` (LOD 0).
-    fn write(
+    /// Write a C-contiguous array at `start` (LOD 0): float32 values, or int8/int16
+    /// storage values (no scaling) for a file of that type, as OpenZGY `write`.
+    fn write(&mut self, py: Python<'_>, start: T3<usize>, data: Samples<'_>) -> PyResult<()> {
+        let w = self.w.as_mut().ok_or_else(closed)?;
+        let start = [start.0, start.1, start.2];
+        match data {
+            Samples::F32(a) => {
+                let (s, shape) = contiguous(&a)?;
+                py.detach(|| w.write(start, shape, s))
+            }
+            Samples::I8(a) => {
+                let (s, shape) = contiguous(&a)?;
+                py.detach(|| w.write_i8(start, shape, s))
+            }
+            Samples::I16(a) => {
+                let (s, shape) = contiguous(&a)?;
+                py.detach(|| w.write_i16(start, shape, s))
+            }
+        }
+        .map_err(err)
+    }
+
+    /// Set the box `start .. start+size` (LOD 0) to `value`, as OpenZGY `writeconst`.
+    /// `is_storage`: `value` is a storage value (int8/int16 code), else a float value.
+    /// Bricks that the box covers completely are stored as constants, with no sample data.
+    #[pyo3(signature = (start, value, size, is_storage = false))]
+    fn writeconst(
         &mut self,
         py: Python<'_>,
         start: T3<usize>,
-        data: PyReadonlyArray3<'_, f32>,
+        value: f32,
+        size: T3<usize>,
+        is_storage: bool,
     ) -> PyResult<()> {
         let w = self.w.as_mut().ok_or_else(closed)?;
-        let shape = data.shape();
-        let shape = [shape[0], shape[1], shape[2]];
-        let slice = data
-            .as_slice()
-            .map_err(|_| PyValueError::new_err("data must be C-contiguous"))?;
-        py.detach(|| w.write([start.0, start.1, start.2], shape, slice))
-            .map_err(err)
+        py.detach(|| {
+            w.write_const(
+                [start.0, start.1, start.2],
+                [size.0, size.1, size.2],
+                value,
+                is_storage,
+            )
+        })
+        .map_err(err)
     }
 
     /// Build LODs, statistics and histogram, write the header, sync, and rename

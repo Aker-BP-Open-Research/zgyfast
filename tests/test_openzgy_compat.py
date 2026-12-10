@@ -58,6 +58,9 @@ CASES = [
     ((130, 70, 100), "float", None, "partial"),
     ((101, 71, 91), "int16", None, "partial"),
     ((40, 30, 20), "float", None, "whole"),
+    # 9x6x2 LOD-0 bricks, 5 LODs: odd row counts at several LODs.
+    ((520, 330, 70), "int8", None, "whole"),
+    ((520, 330, 70), "float", None, "partial"),
 ]
 
 
@@ -108,6 +111,10 @@ def test_write_matches_openzgy(case, tmp_path):
     ref_fn, our_fn = tmp_path / "ref.zgy", tmp_path / "ours.zgy"
     write_ref(ref_fn, shape, dtype, snr, boxes, data)
     write_ours(our_fn, shape, dtype, snr, boxes, data)
+    assert_same(ref_fn, our_fn, shape)
+
+
+def assert_same(ref_fn, our_fn, shape):
     with openzgy.ZgyReader(str(ref_fn)) as r, openzgy.ZgyReader(str(our_fn)) as o:
         assert r.nlods == o.nlods
         for lod in range(r.nlods):
@@ -127,3 +134,50 @@ def test_write_matches_openzgy(case, tmp_path):
         np.testing.assert_allclose(o.corners, r.corners)
     # Our reader reads OpenZGY's file and our own the same way.
     np.testing.assert_array_equal(zgyfast.tools.cube(our_fn), zgyfast.tools.cube(ref_fn))
+
+
+# (start, size, value): brick-aligned runs, unaligned boxes, a box over data, and the survey edge.
+CONST_BOXES = [((0, 0, 0), (64, 128, 192), -1), ((64, 0, 0), (66, 70, 100), 3),
+               ((5, 7, 9), (20, 30, 40), 2), ((70, 70, 60), (30, 20, 30), 0),
+               ((64, 64, 64), (64, 64, 64), 5)]
+
+
+@pytest.mark.parametrize("dtype", ["float", "int8", "int16"])
+def test_writeconst_matches_openzgy(dtype, tmp_path):
+    """writeconst, and for int files write() of storage values, as in OpenZGY."""
+    from openzgy.api import SampleDataType
+    shape = (130, 140, 200)
+    data = ramp(shape, 2)
+    lo, hi = (60, 64, 0), shape
+    box = np.ascontiguousarray(data[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]])
+    if dtype != "float":
+        box = np.clip(box, -128, 127).astype(dtype)
+    corners = [(1000.0, 2000.0), (1100.0, 2000.0), (1000.0, 2300.0), (1100.0, 2300.0)]
+    datarange = (-300.0, 300.0) if dtype != "float" else None
+    is_storage = dtype != "float"
+    ref_fn, our_fn = tmp_path / "ref.zgy", tmp_path / "ours.zgy"
+    kw = {"datarange": datarange} if datarange else {}
+    with openzgy.ZgyWriter(str(ref_fn), size=shape, zstart=10.0, zinc=4.0, annotstart=(100, 200),
+                           annotinc=(1, 2), corners=corners,
+                           datatype=getattr(SampleDataType, dtype), **kw) as w:
+        w.write(lo, box)
+        for start, size, v in CONST_BOXES:
+            w.writeconst(start, v, size, is_storage)
+        w.finalize()
+    w = zgyfast.ZgyWriter(str(our_fn), shape, 10.0, 4.0, (100.0, 200.0), (1.0, 2.0), corners,
+                          datatype=dtype, datarange=datarange)
+    w.write(lo, box)
+    for start, size, v in CONST_BOXES:
+        w.writeconst(start, np.int8(v), size, is_storage)
+    w.close()
+    assert_same(ref_fn, our_fn, shape)
+
+
+def test_write_storage_needs_matching_type(tmp_path):
+    w = zgyfast.ZgyWriter(str(tmp_path / "a.zgy"), (10, 10, 10), 0.0, 1.0, (0.0, 0.0), (1.0, 1.0),
+                          [(0.0, 0.0)] * 4, datatype="int8", datarange=(-1.0, 1.0))
+    with pytest.raises(ValueError, match="int16 data cannot be written to a int8 file"):
+        w.write((0, 0, 0), np.zeros((2, 2, 2), np.int16))
+    with pytest.raises(ValueError, match="not a int8 value"):
+        w.writeconst((0, 0, 0), 200, (2, 2, 2), True)
+    w.discard()

@@ -218,6 +218,15 @@ pub(crate) fn parallel() -> bool {
     *PID.get_or_init(std::process::id) == std::process::id()
 }
 
+/// Threads that `par_map` uses.
+pub(crate) fn threads() -> usize {
+    #[cfg(feature = "parallel")]
+    if parallel() {
+        return rayon::current_num_threads();
+    }
+    1
+}
+
 /// Parallel map over a Vec when `parallel()`, sequential otherwise.
 pub(crate) fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Send) -> Vec<R> {
     #[cfg(feature = "parallel")]
