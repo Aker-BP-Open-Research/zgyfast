@@ -106,6 +106,9 @@ each brick is decoded once and all bricks are read in parallel. `zgyfast.ZgyWrit
 writer; call `close()` to finish the file, or `discard()` to delete the `.tmp` file.
 `ZgyWriter.writeconst(start, value, size, is_storage=False)` sets a box to one value, as OpenZGY
 `writeconst`; bricks that the box covers completely are stored as constants, with no sample data.
+`ZgyReader.readconst(start, size, lod=0, as_float=True)` returns the value of a box if the brick
+table shows that all its samples are the same, else `None`, as OpenZGY `readconst`; it reads no
+sample data.
 `ZgyWriter.write(start, data)` takes float32 values, or for int8/int16 files also an array of that
 type with storage values (no scaling, 1 or 2 bytes per sample instead of 4).
 

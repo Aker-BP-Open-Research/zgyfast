@@ -109,6 +109,28 @@ impl ZgyReader {
         Ok(Array3::from_shape_vec(s, v).unwrap().into_pyarray(py))
     }
 
+    /// The value of all samples of the box `start .. start+size` at `lod` if the brick
+    /// table shows that they are the same, else None (as OpenZGY `readconst`; no sample
+    /// data is read). `as_float`: float value, else storage value (int8/int16 code).
+    #[pyo3(signature = (start, size, lod = 0, as_float = true))]
+    fn readconst(
+        &self,
+        start: T3<usize>,
+        size: T3<usize>,
+        lod: usize,
+        as_float: bool,
+    ) -> PyResult<Option<f32>> {
+        self.with(|r| {
+            r.read_const(
+                lod,
+                [start.0, start.1, start.2],
+                [size.0, size.1, size.2],
+                as_float,
+            )
+        })?
+        .map_err(err)
+    }
+
     /// Read samples `k0 .. k0+nk` of the traces at `ij` (int array, shape (n, 2)) at `lod`.
     /// Returns float32, shape (n, nk). Each brick is decoded once; bricks are read in parallel.
     #[pyo3(signature = (ij, k0, nk, lod = 0))]

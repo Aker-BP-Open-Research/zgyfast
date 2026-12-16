@@ -276,6 +276,32 @@ impl Cache {
     }
 }
 
+/// Brick positions that the box `start .. start+size` at `lod` touches (none if the box is
+/// empty); an error if the box is outside the survey.
+fn bricks_of(m: &Meta, lod: usize, start: [usize; 3], size: [usize; 3]) -> Result<Vec<[usize; 3]>> {
+    let ssz = m.size_at(lod.min(m.nlods().saturating_sub(1)));
+    if lod >= m.nlods() || (0..3).any(|d| start[d] > ssz[d] || size[d] > ssz[d] - start[d]) {
+        return Err(Error::User(format!(
+            "read of {size:?} at {start:?} lod {lod} is outside survey {ssz:?}"
+        )));
+    }
+    if size.contains(&0) {
+        return Ok(vec![]);
+    }
+    let bs = m.bs;
+    let b0 = [0, 1, 2].map(|d| start[d] / bs[d]);
+    let b1 = [0, 1, 2].map(|d| (start[d] + size[d] - 1) / bs[d]);
+    let mut bricks = Vec::new();
+    for bi in b0[0]..=b1[0] {
+        for bj in b0[1]..=b1[1] {
+            for bk in b0[2]..=b1[2] {
+                bricks.push([bi, bj, bk]);
+            }
+        }
+    }
+    Ok(bricks)
+}
+
 /// Read a region at `lod` into `out` (C order, shape `size`).
 /// `convert`: true = float values, false = storage values.
 /// `lut(i)` gives the brick LUT entry and the compressed size for LUT index i.
@@ -291,32 +317,20 @@ pub(crate) fn read_region(
     out: &mut [f32],
     convert: bool,
 ) -> Result<()> {
-    let ssz = m.size_at(lod.min(m.nlods().saturating_sub(1)));
-    if lod >= m.nlods()
-        || (0..3).any(|d| start[d] > ssz[d] || size[d] > ssz[d] - start[d])
-        || out.len() != size.iter().product()
-    {
+    if out.len() != size.iter().product() {
         return Err(Error::User(format!(
-            "read of {size:?} at {start:?} lod {lod} is outside survey {ssz:?} (or buffer has wrong length)"
+            "buffer of {} samples for a read of {size:?}",
+            out.len()
         )));
     }
-    if size.contains(&0) {
+    let bricks = bricks_of(m, lod, start, size)?;
+    if bricks.is_empty() {
         return Ok(());
     }
     let bs = m.bs;
     let (a, b) = if convert { m.scale() } else { (1.0, 0.0) };
     let (a, b) = (a as f32, b as f32);
     let identity = a == 1.0 && b == 0.0;
-    let b0 = [0, 1, 2].map(|d| start[d] / bs[d]);
-    let b1 = [0, 1, 2].map(|d| (start[d] + size[d] - 1) / bs[d]);
-    let mut bricks = Vec::new();
-    for bi in b0[0]..=b1[0] {
-        for bj in b0[1]..=b1[1] {
-            for bk in b0[2]..=b1[2] {
-                bricks.push([bi, bj, bk]);
-            }
-        }
-    }
     let item = m.datatype.itemsize();
     // Plan each brick (cache lookups and touches in brick order), then read and decode.
     let mut jobs = Vec::with_capacity(bricks.len());
@@ -485,6 +499,34 @@ impl<S: Storage> Reader<S> {
             out,
             true,
         )
+    }
+
+    /// The value of every sample of the box `start .. start+size` at `lod` if the brick LUT
+    /// shows that they are all the same (only Constant and Missing bricks), else None. As
+    /// OpenZGY `readconst`, no sample data is read, so a box of stored bricks gives None
+    /// even if its samples are all the same. `as_float`: float value, else storage value.
+    pub fn read_const(
+        &self,
+        lod: usize,
+        start: [usize; 3],
+        size: [usize; 3],
+        as_float: bool,
+    ) -> Result<Option<f32>> {
+        let m = &self.meta;
+        let mut value: Option<f32> = None;
+        for bp in bricks_of(m, lod, start, size)? {
+            let v = match decode_entry(m.blut[m.brick_index(lod, bp)])? {
+                Entry::Missing => m.default_storage(),
+                Entry::Constant(bits) => m.datatype.const_value(bits),
+                _ => return Ok(None),
+            };
+            if value.is_some_and(|w| w != v && !(w.is_nan() && v.is_nan())) {
+                return Ok(None);
+            }
+            value = Some(v);
+        }
+        let (a, b) = m.scale();
+        Ok(value.map(|v| if as_float { v * a as f32 + b as f32 } else { v }))
     }
 
     pub fn read(&self, lod: usize, start: [usize; 3], size: [usize; 3]) -> Result<Vec<f32>> {

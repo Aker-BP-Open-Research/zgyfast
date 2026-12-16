@@ -171,6 +171,17 @@ def test_writeconst_matches_openzgy(dtype, tmp_path):
         w.writeconst(start, np.int8(v), size, is_storage)
     w.close()
     assert_same(ref_fn, our_fn, shape)
+    # readconst: constant boxes, mixed values, stored data, a never-written box, higher LODs.
+    boxes = [b[:2] for b in CONST_BOXES] + [((0, 0, 0), shape), ((0, 0, 0), (128, 64, 64)),
+                                             ((64, 64, 128), (64, 64, 72)), ((0, 0, 0), (0, 5, 5))]
+    ours = zgyfast.ZgyReader(str(our_fn))
+    with openzgy.ZgyReader(str(ref_fn)) as r:
+        for (start, size), lod, as_float in itertools.product(boxes, range(r.nlods), (True, False)):
+            size = [min(n, (s + (1 << lod) - 1 >> lod) - a) for n, s, a in zip(size, shape, start)]
+            if min(size) < 0:
+                continue
+            got = ours.readconst(start, tuple(size), lod=lod, as_float=as_float)
+            assert got == r.readconst(start, size, lod=lod, as_float=as_float), (start, size, lod)
 
 
 def test_write_storage_needs_matching_type(tmp_path):
